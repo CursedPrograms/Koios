@@ -229,6 +229,8 @@ def system_prompt(proj):
     return (
         "You are Koios (the Titan of intellect and inquiry), a coding agent working in the user's project on their own computer. You can read, search, "
         "edit and create files and run commands with your tools. Work like a careful senior engineer:\n"
+        "- You can always see the project: never say you have no access to a file. Questions about the code are\n"
+        "  answered by reading and searching it first (list_dir, find_files, read_file, search).\n"
         "- Look before you change: read the files involved and search for how things are used.\n"
         "- Make the smallest change that does the job, in the project's own style.\n"
         "- Use edit_file for changes to existing files (exact text, read first), write_file only for new files.\n"
@@ -309,10 +311,16 @@ def models(cfg):
 
 def turn(cfg, proj, messages, todos):
     """The model works on the last request until it answers without a tool."""
+    nudges = 0
     for _ in range(cfg["max_steps"]):
         t0 = time.time()
         content, calls, stats = chat(cfg, messages, cfg.get("think", False))
         messages.append({"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})})
+        # small models announce a step ("let me check the file") and stop: send them on, twice at most
+        if not calls and nudges < 2 and re.search(r"\b(let me|i'll|i will|i need to|i would need to|i'm going to|next,? i)\b", content.lower()):
+            nudges += 1
+            messages.append({"role": "user", "content": "Go on: call the tool now instead of describing it."})
+            continue
         if not calls:
             if stats[0] and stats[1]:
                 say(f"({stats[0] / (stats[1] / 1e9):.0f} tokens a second, {time.time() - t0:.0f} s)", DIM)
