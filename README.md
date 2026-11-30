@@ -27,10 +27,15 @@ Koios picks by graphics memory, best first:
 | Card | Model it picks |
 |---|---|
 | 24 GB | qwen2.5-coder:32b |
-| 16 GB (Tesla P100, RTX 4080) | qwen2.5-coder:14b |
+| 16 GB (Tesla P100, RX 6800, RTX 4080) | qwen2.5-coder:14b |
 | 8 GB | qwen2.5-coder:7b |
 | 6 GB (RTX 2060), 4 GB (GTX 1050 Ti) | qwen3 4B Instruct |
-| no card Ollama can use (a Ryzen's own graphics) | qwen2.5-coder 3B or 1.5B, on the processor |
+| no card Ollama can use (a Ryzen's own graphics, Intel) | qwen2.5-coder 3B or 1.5B, on the processor |
+
+**Cards it finds:** NVIDIA (nvidia-smi), AMD (the real memory from the Windows registry, or /sys on Linux) and Apple
+silicon. AMD cards Ollama runs on: on Windows the RX 6800 and up of the 6000 series, the 7000 and 9000 series and the
+matching Radeon PRO cards; on Linux the smaller 6000s too. Vega, Polaris and Ryzen graphics run on the processor,
+and Koios says why. With two cards it takes the one with more memory.
 
 - **Pick one yourself** with its alias or a tag: `koios --qwen` (the best Qwen that fits), `koios --coder7`,
   `koios --coder14`, or any Ollama name: `koios --model llama3.1:8b`. `Koios-14B.bat` and `Koios-4B.bat` are shortcuts.

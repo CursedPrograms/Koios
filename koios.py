@@ -462,9 +462,31 @@ def save_models(data):
         f.write("\n")
 
 
-def detect_gpu():
-    """(name, GB of graphics memory) of the biggest card the models can run on: NVIDIA through nvidia-smi. A
-    card Ollama can't use here (a Ryzen's or Intel's own graphics) counts as 0 GB: the processor runs the model."""
+# AMD cards Ollama runs on (ROCm): on Windows the RX 6800 and up of the 6000 series, the 7000 and 9000 series and their
+# Radeon PRO kin; on Linux also the smaller 6000s (with HSA_OVERRIDE_GFX_VERSION). Vega, Polaris and a Ryzen's own
+# graphics aren't supported: the processor runs the model there.
+AMD_OK_WINDOWS = re.compile(r"rx\s*(6800|6900|6950|7[0-9]{3}|9[0-9]{3})|radeon\s*pro\s*w(6800|7[0-9]{3}|9[0-9]{3})|radeon\s*vii", re.I)
+AMD_OK_LINUX = re.compile(r"rx\s*(6[0-9]{3}|7[0-9]{3}|9[0-9]{3})|radeon\s*pro\s*w(6[0-9]{3}|7[0-9]{3}|9[0-9]{3})|radeon\s*vii|instinct", re.I)
+
+
+def gpu_usable(name, vram, system=None):
+    """Whether Ollama can run models on this card, and why not when it can't."""
+    system = system or platform.system()
+    n = name.lower()
+    if "nvidia" in n or "geforce" in n or "quadro" in n or "tesla" in n or "rtx" in n and "radeon" not in n:
+        return True, ""
+    if "amd" in n or "radeon" in n:
+        if (AMD_OK_LINUX if system == "Linux" else AMD_OK_WINDOWS).search(name):
+            return True, ""
+        if system == "Windows" and AMD_OK_LINUX.search(name):
+            return False, "Ollama on Windows doesn't support this AMD card (on Linux it can, with HSA_OVERRIDE_GFX_VERSION)"
+        return False, "Ollama doesn't support this AMD graphics (a Ryzen's own, Vega or Polaris)"
+    if "intel" in n:
+        return False, "Ollama doesn't run models on Intel graphics"
+    return vram >= 2, ""
+
+
+def _cards_nvidia():
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=10).stdout
@@ -472,21 +494,76 @@ def detect_gpu():
         for line in out.strip().splitlines():
             name, mb = [s.strip() for s in line.rsplit(",", 1)]
             cards.append((name, float(mb) / 1024))
-        if cards:
-            return max(cards, key=lambda c: c[1])
+        return cards
     except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    if os.name == "nt":
-        try:
-            out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                  "(Get-CimInstance Win32_VideoController).Name -join ' / '"],
-                                 capture_output=True, text=True, timeout=15).stdout.strip()
-            if out:
-                return out + " (not used by Ollama here: the processor runs the model)", 0.0
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return "no graphics card found (the processor runs the model)", 0.0
+        return []
 
+
+def _cards_windows():
+    """Every display adapter with its real memory: the registry's 64-bit qwMemorySize (Windows' usual query stops at
+    4 GB, so a 16 GB RX 6800 would show as 4)."""
+    script = (r"Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' "
+              r"-ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; "
+              r"if ($p.DriverDesc) { $m = $p.'HardwareInformation.qwMemorySize'; if (-not $m) { $m = $p.'HardwareInformation.MemorySize' }; "
+              r"if ($m -is [byte[]]) { $m = [BitConverter]::ToUInt32($m, 0) }; '{0}|{1}' -f $p.DriverDesc, $m } }")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    cards = []
+    for line in out.strip().splitlines():
+        name, _, size = line.rpartition("|")
+        if name and "basic" not in name.lower() and "virtual" not in name.lower():
+            try:
+                cards.append((name.strip(), int(size or 0) / 1024 ** 3))
+            except ValueError:
+                cards.append((name.strip(), 0.0))
+    return cards
+
+
+def _cards_linux():
+    """AMD cards from the kernel (amdgpu reports its VRAM in /sys), named by rocm-smi when it's there."""
+    import glob
+    cards = []
+    for path in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
+        try:
+            vram = int(open(path).read()) / 1024 ** 3
+            dev = os.path.dirname(path)
+            name = "AMD Radeon"
+            try:
+                name = open(os.path.join(dev, "product_name")).read().strip() or name
+            except OSError:
+                pass
+            cards.append((name if "amd" in name.lower() or "radeon" in name.lower() else "AMD " + name, vram))
+        except (OSError, ValueError):
+            pass
+    return cards
+
+
+def detect_gpu():
+    """(name, GB of graphics memory) of the biggest card Ollama can run models on: NVIDIA (nvidia-smi), AMD (the
+    registry on Windows, /sys on Linux), Apple silicon (its unified memory). With none it can use: the reason, 0 GB
+    (the processor runs the model)."""
+    system = platform.system()
+    if system == "Darwin" and platform.machine() == "arm64":
+        try:
+            mem = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout) / 1024 ** 3
+            return f"Apple silicon ({mem:.0f} GB shared)", mem * 0.65
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    cards = _cards_nvidia()
+    seen = {c[0].lower() for c in cards}
+    for c in (_cards_windows() if system == "Windows" else _cards_linux() if system == "Linux" else []):
+        if c[0].lower() not in seen:
+            cards.append(c)
+    usable = [c for c in cards if gpu_usable(c[0], c[1], system)[0]]
+    if usable:
+        return max(usable, key=lambda c: c[1])
+    if cards:
+        name, vram = max(cards, key=lambda c: c[1])
+        why = gpu_usable(name, vram, system)[1] or "Ollama can't use it"
+        return f"{name} ({why}: the processor runs the model)", 0.0
+    return "no graphics card found (the processor runs the model)", 0.0
 
 def installed(cfg):
     with urllib.request.urlopen(cfg["host"].rstrip("/") + "/api/tags", timeout=10) as r:
