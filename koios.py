@@ -154,6 +154,17 @@ def reindent(body, old_text, new_text):
     return "\n".join(block) + trail, "\n".join(out) + trail
 
 
+STUB_PATTERNS = [r"\bplaceholder\b", r"//\s*implementation of", r"#\s*implementation of", r"\bTODO\b", r"\bnot implemented\b",
+                 r"//\s*ported implementation", r"\.\.\.\s*rest of", r"//\s*\.\.\.$", r"pass\s*#\s*todo"]
+
+
+def placeholders(text):
+    """The kinds of stand-in a model leaves instead of code (to catch "finished" work that isn't)."""
+    low = text.lower()
+    return {p.strip("\\b").replace("\\s*", " ").replace("\\.", ".") for p in STUB_PATTERNS
+            if re.search(p, low if p != r"\bTODO\b" else text, re.M)}
+
+
 def calls_in_text(content):
     """Tool calls a model wrote out as text instead of as tool calls (Qwen2.5-Coder does: a ```json block, <tool_call>
     tags, or bare JSON with "name" and "arguments"). Only names of Koios's own tools count."""
@@ -290,6 +301,11 @@ def run_tool(proj, name, a, todos):
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w", encoding="utf-8", newline="") as f:
             f.write(new)
+        stubs = placeholders(new) - placeholders(old or "")
+        if stubs:
+            return (f"Wrote {proj.rel(full)} ({len(new.splitlines())} lines), but it has placeholders instead of code ("
+                    + ", ".join(sorted(stubs)[:4]) + "). The task isn't done: replace them with the real implementation, "
+                    "one function at a time with edit_file.")
         return f"Wrote {proj.rel(full)} ({len(new.splitlines())} lines)"
     if name == "list_dir":
         full = proj.path(a.get("path") or ".")
@@ -381,7 +397,9 @@ def system_prompt(proj):
         "- Look before you change: read the files involved and search for how things are used.\n"
         "- Make the smallest change that does the job, in the project's own style.\n"
         "- Use edit_file for changes to existing files (exact text, read first), write_file only for new files.\n"
-        "- For bigger tasks keep a todo checklist and tick items off.\n"
+        "- For bigger tasks keep a todo checklist and tick items off, and work one function at a time.\n"
+        "- Never write placeholders, stubs or \"// implementation here\": write the real code. If a file is long, write\n"
+        "  it in parts (write_file the start, then edit_file to add the rest), but every part real.\n"
         "- After changing code, build or test it with run_command when the project has a way to.\n"
         "- Never announce a step (\"now I'll run the tests\") and stop: call the tool in the same reply. Only answer\n"
         "  without a tool when the whole task is done, and then say what you changed and what the checks showed.\n"
