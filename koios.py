@@ -126,6 +126,34 @@ def clip(text):
     return text if len(text) <= MAX_OUT else text[:MAX_OUT] + f"\n... ({len(text) - MAX_OUT} more characters cut)"
 
 
+def reindent(body, old_text, new_text):
+    """Small models copy a block with its indentation shifted (the line numbers they read blur into it). Finds the
+    block whose lines match old_text's once stripped, and returns (the block as it is in the file, new_text with each
+    line's indentation mapped the same way); None when there's no single such block."""
+    want = [l.strip() for l in old_text.strip("\n").split("\n")]
+    if not any(want):
+        return None
+    lines = body.split("\n")
+    hits = [i for i in range(len(lines) - len(want) + 1) if [l.strip() for l in lines[i:i + len(want)]] == want]
+    if len(hits) != 1:
+        return None
+    block = lines[hits[0]:hits[0] + len(want)]
+    ind = lambda s: len(s) - len(s.lstrip(" "))
+    olds = [l for l in old_text.strip("\n").split("\n")]
+    mapping = {ind(o): ind(f) for o, f in zip(olds, block) if o.strip()}
+    first = next((ind(o), ind(f)) for o, f in zip(olds, block) if o.strip())
+    out = []
+    for l in new_text.strip("\n").split("\n"):
+        if not l.strip():
+            out.append("")
+            continue
+        n = ind(l)
+        to = mapping.get(n, max(0, n + first[1] - first[0]))
+        out.append(" " * to + l.lstrip(" "))
+    trail = "\n" if old_text.endswith("\n") else ""
+    return "\n".join(block) + trail, "\n".join(out) + trail
+
+
 def unescape(text):
     """Small models sometimes send code with its line breaks written out as \\n: one long line. Turned back."""
     if "\n" not in text and text.count("\\n") >= 2:
@@ -179,7 +207,7 @@ def run_tool(proj, name, a, todos):
         if len(lines) <= WHOLE_FILE:   # small models read a slice and never read on: a file this size comes whole
             start, count = 1, len(lines)
         part = lines[start - 1:start - 1 + count]
-        out = "\n".join(f"{start + i:>5}  {l}" for i, l in enumerate(part))
+        out = "\n".join(f"{start + i:>6}\t{l}" for i, l in enumerate(part))   # cat -n: the tab keeps the number apart
         if start - 1 + count < len(lines):
             out += f"\n... ({len(lines)} lines in all; read on with offset {start + count})"
         return out or "(empty file)"
@@ -203,12 +231,28 @@ def run_tool(proj, name, a, todos):
                 old_text, new_text = unescape(old_text), unescape(new_text)
             elif "\n" in old_text:
                 new_text = unescape(new_text)
-            n = old.count(old_text)
+            # matched without regard to line endings (the model sees the file without \r) or to spaces at line ends;
+            # the file keeps its own line endings
+            crlf = "\r\n" in old
+            body, old_text, new_text = old.replace("\r\n", "\n"), old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n")
+            if old_text not in body:
+                strip = lambda s: "\n".join(l.rstrip() for l in s.split("\n"))
+                if strip(old_text) in strip(body):
+                    body, old_text = strip(body), strip(old_text)
+            if os.environ.get("KOIOS_DEBUG"):
+                say("old_text=" + repr(a["old_text"])[:400], DIM)
+            if old_text not in body:   # the right lines with the wrong indentation: matched by content, re-indented
+                found = reindent(body, old_text, new_text)
+                if found:
+                    old_text, new_text = found
+            n = body.count(old_text)
             if n == 0:
                 return "Error: old_text isn't in the file. Read the file again and copy the text exactly."
             if n > 1 and not a.get("replace_all"):
                 return f"Error: old_text is in the file {n} times. Add surrounding lines to make it unique, or set replace_all."
-            new = old.replace(old_text, new_text) if a.get("replace_all") else old.replace(old_text, new_text, 1)
+            new = body.replace(old_text, new_text) if a.get("replace_all") else body.replace(old_text, new_text, 1)
+            if crlf:
+                new = new.replace("\n", "\r\n")
         problem = broken(full, new, old)
         if problem:
             return f"Error: nothing was written, that would break {proj.rel(full)}: {problem}. Fix it and try again."
@@ -635,6 +679,8 @@ def turn(cfg, proj, messages, todos):
                 result = run_tool(proj, name, args, todos)
             except (OSError, ValueError, KeyError) as e:
                 result = f"Error: {type(e).__name__}: {e}"
+            if name in ("write_file", "edit_file", "run_command") and result.startswith("Error"):
+                say(f"  {result[:160]}", RED)
             messages.append({"role": "tool", "content": clip(result), "tool_name": name})
     say(f"Stopped after {cfg['max_steps']} steps; say 'go on' to continue.", YELLOW)
 

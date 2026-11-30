@@ -1,4 +1,8 @@
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 # Koios
+
+**Website:** https://cursedprograms.github.io/Koios/
 
 **A coding agent on your own GPU.** Ask for a change in plain words and Koios reads your project, searches it, edits
 the files and runs the build or the tests, with a local model through [Ollama](https://ollama.com). Nothing leaves
@@ -6,6 +10,8 @@ your PC, and it asks before it writes a file or runs a command.
 
 **The name.** Koios was the Titan of intellect and inquiry in Greek myth: the questioning mind, the axis the heavens
 turn on. An agent that asks before it acts gets his name.
+
+![Koios fixing two bugs on an RTX 2060: it reads the files, shows its edit as a diff, and runs the tests](images/session.png)
 
 ## Start
 
@@ -79,4 +85,22 @@ Koios picks by graphics memory, best first:
 Runs models through [Ollama](https://ollama.com). The models in the list are
 [Qwen2.5-Coder](https://github.com/QwenLM/Qwen2.5-Coder) and [Qwen3](https://github.com/QwenLM/Qwen3) (Apache-2.0).
 
-[Farica☆Kimora](https://github.com/Farica-Kimora) © Cursed Entertainment
+---
+
+<br>
+<div align="center">
+<a href="https://github.com/Farica-Kimora">Farica☆Kimora</a> © Cursed Entertainment 2026
+</div>
+<br>
+<div align="center">
+<a href="https://cursed-entertainment.itch.io/" target="_blank">
+    <img src="https://github.com/CursedPrograms/cursedentertainment/raw/main/images/logos/logo-wide-grey.png"
+        alt="CursedEntertainment Logo" style="width:250px;">
+</a>
+</div>
+<br>
+<div align="center">
+  <a href="https://github.com/SynthWomb" target="_blank">
+    <img src="https://github.com/SynthWomb/synth.womb/raw/main/logos/synthwomb07.png" alt="SynthWomb" style="width:200px;"/>
+  </a>
+</div>
