@@ -12,8 +12,11 @@ turn on. An agent that asks before it acts gets his name.
 1. Install Ollama and get a coding model:
    - a 16 GB card (Tesla P100, RTX 4080...): `ollama pull qwen2.5-coder:14b` (the default)
    - a 6-8 GB card: `ollama pull qwen2.5-coder:7b`, or `qwen3:4b-instruct-2507-q4_K_M` with `--ctx 8192`
-2. In your project folder run `Koios.bat` (or `Koios.ps1`, `Koios.sh`), or `python koios.py --dir PATH`. On a 6 GB card
-   (RTX 2060) run `Koios-2060.bat` instead: the 4B model with an 8k context, so it all stays on the GPU.
+2. In your project folder run the launcher for your model size (each also has a `.ps1` and a `.sh`):
+   - `Koios-14B.bat`: qwen2.5-coder:14b with a 16k context, for a 16 GB card (`Koios.bat` is the same).
+   - `Koios-4B.bat`: the 4B model with an 8k context, so it all stays on a 6 GB card like the RTX 2060.
+
+   Or `python koios.py --model NAME --ctx N --dir PATH`.
 3. Type what you want: "the tests fail, find out why and fix it", "add a --verbose flag", "explain how saving works".
 
 Ollama on another PC (the one with the big card): `--host http://192.168.1.20:11434`, or set `OLLAMA_HOST`.

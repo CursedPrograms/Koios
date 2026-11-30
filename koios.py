@@ -117,6 +117,41 @@ def clip(text):
     return text if len(text) <= MAX_OUT else text[:MAX_OUT] + f"\n... ({len(text) - MAX_OUT} more characters cut)"
 
 
+def unescape(text):
+    """Small models sometimes send code with its line breaks written out as \\n: one long line. Turned back."""
+    if "\n" not in text and text.count("\\n") >= 2:
+        return text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+    return text
+
+
+def broken(full, new, old):
+    """Why the new content would break the file (Python that doesn't parse, JSON that doesn't load), or None.
+    A file that was already broken isn't held to it."""
+    ext = os.path.splitext(full)[1].lower()
+    try:
+        if ext in (".py", ".pyw"):
+            compile(new, full, "exec")
+        elif ext == ".json":
+            json.loads(new)
+        else:
+            return None
+    except SyntaxError as e:
+        try:
+            if old is not None:
+                compile(old, full, "exec")
+        except SyntaxError:
+            return None
+        return f"{type(e).__name__} on line {e.lineno}: {e.msg} ({(e.text or '').strip()[:80]})"
+    except ValueError as e:
+        if old is not None:
+            try:
+                json.loads(old)
+            except ValueError:
+                return None
+        return f"invalid JSON: {e}"
+    return None
+
+
 def show_diff(old, new, name):
     lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), name, name, lineterm="", n=2))
     for line in lines[2:60]:
@@ -144,16 +179,24 @@ def run_tool(proj, name, a, todos):
             with open(full, encoding="utf-8", errors="replace", newline="") as f:
                 old = f.read()
         if name == "write_file":
-            new = a["content"]
+            new = unescape(a["content"])
         else:
             if old is None:
                 return f"Error: {a['path']} doesn't exist (use write_file to create it)"
-            n = old.count(a["old_text"])
+            old_text, new_text = a["old_text"], a["new_text"]
+            if old_text not in old and unescape(old_text) in old:   # sent with \n written out
+                old_text, new_text = unescape(old_text), unescape(new_text)
+            elif "\n" in old_text:
+                new_text = unescape(new_text)
+            n = old.count(old_text)
             if n == 0:
                 return "Error: old_text isn't in the file. Read the file again and copy the text exactly."
             if n > 1 and not a.get("replace_all"):
                 return f"Error: old_text is in the file {n} times. Add surrounding lines to make it unique, or set replace_all."
-            new = old.replace(a["old_text"], a["new_text"]) if a.get("replace_all") else old.replace(a["old_text"], a["new_text"], 1)
+            new = old.replace(old_text, new_text) if a.get("replace_all") else old.replace(old_text, new_text, 1)
+        problem = broken(full, new, old)
+        if problem:
+            return f"Error: nothing was written, that would break {proj.rel(full)}: {problem}. Fix it and try again."
         say(f"{BOLD}{'edit' if old is not None else 'new file'}: {proj.rel(full)}{END}")
         show_diff(old or "", new, proj.rel(full))
         if not proj.ask("write", f"Write {proj.rel(full)}?"):
@@ -215,7 +258,26 @@ def run_tool(proj, name, a, todos):
 # ---- the model ------------------------------------------------------------------------------------------------
 def post(host, path, body, stream):
     req = urllib.request.Request(host.rstrip("/") + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    return urllib.request.urlopen(req, timeout=600)
+    try:
+        return urllib.request.urlopen(req, timeout=600)
+    except urllib.error.HTTPError as e:   # Ollama says why in the body
+        try:
+            why = json.loads(e.read().decode("utf-8", "replace")).get("error", "")
+        except (ValueError, OSError):
+            why = ""
+        raise RuntimeError(f"HTTP {e.code}: {why or e.reason}") from None
+
+
+def fit(messages, num_ctx):
+    """Keep the conversation inside the context: the oldest tool outputs are cut short first (the last few stay),
+    so a long job doesn't overflow the model. About 3 characters a token."""
+    budget = int(num_ctx * 3 * 0.75)
+    size = lambda: sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls") or "")) for m in messages)
+    for m in messages[1:-6]:
+        if size() <= budget:
+            return
+        if m["role"] == "tool" and len(m["content"]) > 200:
+            m["content"] = m["content"][:150] + "\n... (older output trimmed to save room; run the tool again if needed)"
 
 
 def system_prompt(proj):
@@ -311,11 +373,24 @@ def models(cfg):
 
 def turn(cfg, proj, messages, todos):
     """The model works on the last request until it answers without a tool."""
-    nudges = 0
+    nudges, repeats, said = 0, 0, []
     for _ in range(cfg["max_steps"]):
+        fit(messages, cfg["num_ctx"])
         t0 = time.time()
         content, calls, stats = chat(cfg, messages, cfg.get("think", False))
         messages.append({"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})})
+        # going round in circles (the same words again): a different approach, then stop
+        key = re.sub(r"\W+", " ", content.lower()).strip()[:300]
+        if key and key in said:
+            repeats += 1
+            if repeats >= 3:
+                say("Koios is going round in circles, so it stopped. Try a smaller step, or a bigger model.", YELLOW)
+                return
+            messages.append({"role": "user", "content": "You are repeating yourself. Stop, re-read the last error, and try a "
+                             "different approach: read the file again and make one small edit_file change."})
+            continue
+        if key:
+            said.append(key)
         # small models announce a step ("let me check the file") and stop: send them on, twice at most
         if not calls and nudges < 2 and re.search(r"\b(let me|i'll|i will|i need to|i would need to|i'm going to|next,? i)\b", content.lower()):
             nudges += 1
