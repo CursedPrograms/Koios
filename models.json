@@ -1,0 +1,12 @@
+{
+  "_about": "Koios's models, best first. With no model asked for, Koios takes the first one that fits the graphics card it finds (vram: GB it needs with its context) and is downloaded. --<alias> or --<tag> picks one (--qwen: the best qwen that fits). Add one: koios --add-model NAME --vram GB [--ctx N] [--tags a,b] [--alias x], or edit this file.",
+  "models": [
+    {"alias": "coder32", "name": "qwen2.5-coder:32b", "vram": 22, "ctx": 16384, "tags": ["qwen", "coder"], "about": "Qwen2.5-Coder 32B: the strongest here, for 24 GB cards"},
+    {"alias": "coder14", "name": "qwen2.5-coder:14b", "vram": 12, "ctx": 16384, "tags": ["qwen", "coder"], "about": "Qwen2.5-Coder 14B: for 16 GB cards like the Tesla P100"},
+    {"alias": "qwen14", "name": "qwen3:14b", "vram": 12, "ctx": 16384, "tags": ["qwen"], "about": "Qwen3 14B: thinks before it answers (/think shows it)"},
+    {"alias": "coder7", "name": "qwen2.5-coder:7b", "vram": 6, "ctx": 8192, "tags": ["qwen", "coder"], "about": "Qwen2.5-Coder 7B: for 8 GB cards, a tight fit on 6 GB"},
+    {"alias": "qwen4", "name": "qwen3:4b-instruct-2507-q4_K_M", "vram": 3.5, "ctx": 8192, "tags": ["qwen"], "about": "Qwen3 4B Instruct: 6 GB cards (RTX 2060), 4 GB ones (GTX 1050 Ti)"},
+    {"alias": "coder3", "name": "qwen2.5-coder:3b", "vram": 2.5, "ctx": 8192, "tags": ["qwen", "coder"], "about": "Qwen2.5-Coder 3B: 3-4 GB cards, or the processor"},
+    {"alias": "coder1", "name": "qwen2.5-coder:1.5b", "vram": 1.5, "ctx": 8192, "tags": ["qwen", "coder"], "about": "Qwen2.5-Coder 1.5B: no graphics card (a Ryzen's own graphics, the processor)"}
+  ]
+}

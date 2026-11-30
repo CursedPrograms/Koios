@@ -1,10 +1,11 @@
 """Koios - a coding agent in your terminal, on your own GPU: a local model (through Ollama) that reads, searches,
 edits and runs things in your project, asking before it changes anything.
 
-    python koios.py [--model qwen2.5-coder:14b] [--host http://127.0.0.1:11434] [--yes] [--dir PATH] [prompt]
+    python koios.py [--qwen | --coder7 | --model NAME] [--host URL] [--yes | --plan] [--dir PATH] [prompt]
 
-Standard library only. Talks to Ollama's /api/chat with tools. Sized for a 16 GB Tesla P100 (qwen2.5-coder:14b);
-a 6 GB card runs the 4B/7B models.
+Standard library only. Talks to Ollama's /api/chat with tools. With no model asked for it picks the best one in
+models.json that fits the graphics card it finds (a 16 GB Tesla P100: qwen2.5-coder:14b; a 6 GB RTX 2060 or a 4 GB
+GTX 1050 Ti: qwen3 4B; no usable card: a small one on the processor). Shift+Tab cycles the modes.
 """
 import argparse
 import difflib
@@ -23,7 +24,7 @@ import urllib.request
 VERSION = "1.0.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(os.path.expanduser("~"), ".koios.json")
-DEFAULTS = {"model": "qwen2.5-coder:14b", "host": "http://127.0.0.1:11434", "num_ctx": 16384, "temperature": 0.2,
+DEFAULTS = {"model": "auto", "host": "http://127.0.0.1:11434", "num_ctx": 16384, "temperature": 0.2,
             "think": False, "max_steps": 40}
 # the shell commands run in: PowerShell 7 when it's installed (it has && and ||, like sh), else cmd, else sh
 if os.name == "nt":
@@ -52,6 +53,7 @@ class Project:
     def __init__(self, root, auto_yes):
         self.root = os.path.abspath(root)
         self.auto = {"write": auto_yes, "run": auto_yes}   # "always" answers, per kind
+        self.mode = "normal"                                 # normal, accept edits, plan, auto (Shift+Tab)
         self.backups = []                                    # (path, old content or None) for /undo
 
     def path(self, p):
@@ -65,7 +67,7 @@ class Project:
         return os.path.relpath(full, self.root).replace("\\", "/")
 
     def ask(self, kind, question):
-        if self.auto.get(kind):
+        if self.mode == "auto" or (self.mode == "accept edits" and kind == "write") or self.auto.get(kind):
             return True
         while True:
             say(f"{YELLOW}? {question} {END}[y]es / [n]o / [a]lways for {kind}: ", end="")
@@ -181,6 +183,10 @@ def run_tool(proj, name, a, todos):
         if start - 1 + count < len(lines):
             out += f"\n... ({len(lines)} lines in all; read on with offset {start + count})"
         return out or "(empty file)"
+    if name in ("write_file", "edit_file", "run_command") and proj.mode == "plan":
+        return ("Plan mode: nothing may be changed or run now. Finish looking with the read-only tools and give the "
+                "plan, written as what you would do (nothing has been changed); the user switches modes (Shift+Tab) when it's "
+                "time to do it.")
     if name in ("write_file", "edit_file"):
         full = proj.path(a["path"])
         old = None
@@ -349,14 +355,205 @@ def chat(cfg, messages, think_shown=True):
     return content, calls, stats
 
 
+# ---- the models and the graphics card ----------------------------------------------------------------------------
+MODELS_FILE = os.path.join(HERE, "models.json")
+
+
+def load_models():
+    try:
+        with open(MODELS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data
+    except (OSError, ValueError):
+        return {"models": []}
+
+
+def save_models(data):
+    with open(MODELS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def detect_gpu():
+    """(name, GB of graphics memory) of the biggest card the models can run on: NVIDIA through nvidia-smi. A
+    card Ollama can't use here (a Ryzen's or Intel's own graphics) counts as 0 GB: the processor runs the model."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout
+        cards = []
+        for line in out.strip().splitlines():
+            name, mb = [s.strip() for s in line.rsplit(",", 1)]
+            cards.append((name, float(mb) / 1024))
+        if cards:
+            return max(cards, key=lambda c: c[1])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    if os.name == "nt":
+        try:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                  "(Get-CimInstance Win32_VideoController).Name -join ' / '"],
+                                 capture_output=True, text=True, timeout=15).stdout.strip()
+            if out:
+                return out + " (not used by Ollama here: the processor runs the model)", 0.0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "no graphics card found (the processor runs the model)", 0.0
+
+
+def installed(cfg):
+    with urllib.request.urlopen(cfg["host"].rstrip("/") + "/api/tags", timeout=10) as r:
+        return [m["name"] for m in json.load(r).get("models", [])]
+
+
+def is_installed(name, have):
+    return name in have or name + ":latest" in have or (name.endswith(":latest") and name[:-7] in have)
+
+
+def matches(m, want):
+    w = want.lower()
+    return w in (m.get("alias", "").lower(), m["name"].lower()) or w in [t.lower() for t in m.get("tags", [])]
+
+
+def pick(models, have, vram, want=None):
+    """The model to use: the first (best) in the list that matches `want` (an alias, a tag or a name; None: any),
+    fits the card (on the processor: 3 GB or less) and is downloaded; else the best that fits, to download.
+    Returns (model, downloaded)."""
+    cands = [m for m in models if want is None or matches(m, want)]
+    if not cands:
+        return None, False
+    limit = vram if vram > 0 else 3.0
+    fits = [m for m in cands if m.get("vram", 0) <= limit] or [min(cands, key=lambda m: m.get("vram", 0))]
+    for m in fits:
+        if is_installed(m["name"], have):
+            return m, True
+    return fits[0], False
+
+
+# ---- modes: Shift+Tab cycles them ----------------------------------------------------------------------------------
+MODES = [("normal", "", "asks before edits and commands"),
+         ("accept edits", GREEN, "edits without asking, asks before commands"),
+         ("plan", BLUE, "reads and searches only, then gives a plan; changes nothing"),
+         ("auto", YELLOW, "edits and runs without asking")]
+PLAN_NOTE = ("\n\n(Plan mode: look around with the read-only tools (read_file, list_dir, find_files, search), then "
+             "give a short step-by-step plan of what you WOULD change, written as a plan (\"1. In stats.py, remove ...\"), never as "
+             "done. Don't edit files or run commands: the user switches modes to let you.)")
+
+
+# ---- the line editor: history, arrows, Shift+Tab -------------------------------------------------------------------
+def _key_nt():
+    import msvcrt
+    c = msvcrt.getwch()
+    if c in ("\x00", "\xe0"):
+        c2 = msvcrt.getwch()
+        return {"H": "up", "P": "down", "K": "left", "M": "right", "G": "home", "O": "end", "S": "delete",
+                "\x0f": "shift-tab"}.get(c2)
+    return {"\r": "enter", "\n": "enter", "\x08": "backspace", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x1a": "ctrl-d",
+            "\x1b": "esc", "\t": "tab"}.get(c, c)
+
+
+def _key_posix(fd):
+    def ch():
+        return os.read(fd, 1).decode("utf-8", "replace")
+    c = ch()
+    if c == "\x1b":
+        c2 = ch()
+        if c2 in ("[", "O"):
+            c3 = ch()
+            if c3.isdigit():
+                ch()    # the ~ after 3 (delete)
+                return {"3": "delete", "1": "home", "4": "end"}.get(c3)
+            return {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end", "Z": "shift-tab"}.get(c3)
+        return "esc"
+    return {"\r": "enter", "\n": "enter", "\x7f": "backspace", "\x08": "backspace", "\x03": "ctrl-c", "\x04": "ctrl-d",
+            "\t": "tab"}.get(c, c)
+
+
+def read_line(prompt, history, on_shift_tab):
+    """One line of input with editing (arrows, Home/End, Backspace/Delete), history (up/down) and Shift+Tab, which
+    calls on_shift_tab() and redraws the prompt (prompt is a function: the mode may change). Plain input() when
+    the input isn't a terminal."""
+    if not sys.stdin.isatty():
+        line = input(prompt())
+        return line
+    buf, pos, hist = "", 0, len(history)
+
+    def draw():
+        tail = len(buf) - pos
+        sys.stdout.write("\r" + prompt() + buf + "\033[K" + (f"\033[{tail}D" if tail else ""))
+        sys.stdout.flush()
+
+    if os.name == "nt":
+        key = _key_nt
+        restore = None
+    else:
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        key = lambda: _key_posix(fd)
+        restore = lambda: termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    try:
+        draw()
+        while True:
+            k = key()
+            if k is None:
+                continue
+            if k == "enter":
+                sys.stdout.write("\r\n")
+                if buf.strip():
+                    history.append(buf)
+                return buf
+            if k == "ctrl-c":
+                if buf:
+                    buf, pos = "", 0
+                else:
+                    sys.stdout.write("\r\n")
+                    raise KeyboardInterrupt
+            elif k == "ctrl-d" and not buf:
+                sys.stdout.write("\r\n")
+                raise EOFError
+            elif k == "shift-tab":
+                on_shift_tab()
+            elif k == "backspace" and pos:
+                buf, pos = buf[:pos - 1] + buf[pos:], pos - 1
+            elif k == "delete":
+                buf = buf[:pos] + buf[pos + 1:]
+            elif k == "left":
+                pos = max(0, pos - 1)
+            elif k == "right":
+                pos = min(len(buf), pos + 1)
+            elif k == "home":
+                pos = 0
+            elif k == "end":
+                pos = len(buf)
+            elif k == "up" and hist > 0:
+                hist -= 1; buf = history[hist]; pos = len(buf)
+            elif k == "down":
+                hist = min(len(history), hist + 1)
+                buf = history[hist] if hist < len(history) else ""; pos = len(buf)
+            elif k == "esc":
+                buf, pos = "", 0
+            elif k == "tab":
+                buf, pos = buf[:pos] + "    " + buf[pos:], pos + 4
+            elif len(k) == 1 and k >= " ":
+                buf, pos = buf[:pos] + k + buf[pos:], pos + 1
+            draw()
+    finally:
+        if restore:
+            restore()
+
+
 # ---- the session ----------------------------------------------------------------------------------------------
-HELP = f"""{BOLD}Commands{END}
-  /model NAME     switch the model (/models lists them)       /ctx N        context size
-  /yes, /ask      stop or start asking before writes and commands
-  /undo           take back the last file change               /clear        start over
-  /think          show the model's thinking (models that have it)
-  /dir PATH       work in another folder                       /exit         quit
-  Anything else is a request. Ctrl+C stops an answer."""
+HELP = f"""{BOLD}Modes{END} (Shift+Tab cycles them): normal asks before edits and commands - accept edits - plan (changes
+  nothing, gives a plan) - auto (no asking)
+{BOLD}Commands{END}
+  /model NAME     switch model: an alias, a tag (qwen, coder) or a name   /models   the list, what fits this card
+  /add NAME VRAM  add a model to the list (VRAM: GB it needs)             /pull     download the chosen model
+  /ctx N          context size in tokens                                  /think    show the model's thinking
+  /undo           take back the last file change                          /clear    start over
+  /dir PATH       work in another folder                                  /exit     quit
+  Anything else is a request. Ctrl+C stops an answer, Esc clears the line, up/down for earlier lines."""
 
 
 def load_cfg():
@@ -375,9 +572,24 @@ def save_cfg(cfg):
         json.dump({k: cfg[k] for k in DEFAULTS}, f, indent=1)
 
 
-def models(cfg):
-    with urllib.request.urlopen(cfg["host"].rstrip("/") + "/api/tags", timeout=10) as r:
-        return [m["name"] for m in json.load(r).get("models", [])]
+def list_models(data, have, vram):
+    say(f"{BOLD}{'':2}{'alias':13}{'name':34}{'needs':>7}  {'':12}{END}")
+    for m in data["models"]:
+        fits = m.get("vram", 0) <= (vram if vram > 0 else 3.0)
+        mark = (GREEN + "downloaded" if is_installed(m["name"], have) else DIM + "ollama pull") + END
+        say(f"{'' if fits else DIM}  {m.get('alias', ''):13}{m['name']:34}{m.get('vram', 0):>5} GB  {mark}"
+            f"{DIM}  {', '.join(m.get('tags', []))}{END}")
+
+
+def add_model(data, name, vram, ctx=8192, tags=None, alias=None, about=""):
+    """A model into the list, kept in order of how much memory it needs (the biggest, usually the best, first)."""
+    data["models"] = [m for m in data["models"] if m["name"] != name]
+    m = {"alias": alias or re.sub(r"[^a-z0-9]+", "", name.split("/")[-1].split(":")[0].lower())[:12], "name": name,
+         "vram": float(vram), "ctx": int(ctx), "tags": tags or [], "about": about}
+    data["models"].append(m)
+    data["models"].sort(key=lambda x: -x.get("vram", 0))
+    save_models(data)
+    return m
 
 
 def turn(cfg, proj, messages, todos):
@@ -427,43 +639,109 @@ def turn(cfg, proj, messages, todos):
     say(f"Stopped after {cfg['max_steps']} steps; say 'go on' to continue.", YELLOW)
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Koios: a local coding agent (Ollama)")
-    ap.add_argument("prompt", nargs="*", help="a request to start with (then it stays open; with --once it quits)")
-    ap.add_argument("--model"); ap.add_argument("--host"); ap.add_argument("--ctx", type=int)
-    ap.add_argument("--dir", default=os.getcwd(), help="the project folder (default: here)")
-    ap.add_argument("--yes", action="store_true", help="don't ask before writing files or running commands")
-    ap.add_argument("--once", action="store_true", help="do the prompt, then quit")
-    a = ap.parse_args()
-    cfg = load_cfg()
-    for k, v in (("model", a.model), ("host", a.host or os.environ.get("OLLAMA_HOST")), ("num_ctx", a.ctx)):
-        if v:
-            cfg[k] = v if k != "host" or v.startswith("http") else "http://" + v
-    proj = Project(a.dir, a.yes)
-    say(f"{BLUE}{BOLD}Koios{END} {DIM}{VERSION} - {cfg['model']} at {cfg['host']} - {proj.root}{END}")
+def choose(cfg, data, have, vram, want, explicit_ctx):
+    """Sets cfg's model and context from `want` (alias, tag, name) or the card; says what it picked and why."""
+    m, ok = pick(data["models"], have, vram, want)
+    if m is None:
+        if want and ":" in want or (want and is_installed(want, have)):   # a name not in the list: use it as it is
+            cfg["model"] = want
+            say(f"{want} isn't in models.json: using it as it is (/add {want} GB puts it in the list).", DIM)
+            return
+        say(f"No model in models.json matches '{want}'. /models lists them.", YELLOW)
+        return
+    cfg["model"] = m["name"]
+    if not explicit_ctx:
+        cfg["num_ctx"] = int(m.get("ctx", cfg["num_ctx"]))
+    if not ok:
+        say(f"{m['name']} fits this card but isn't downloaded: /pull (or ollama pull {m['name']}).", YELLOW)
+
+
+def pull(cfg, name):
+    say(f"Downloading {name} (ollama pull)...", DIM)
     try:
-        have = models(cfg)
+        subprocess.run(["ollama", "pull", name])
+    except OSError as e:
+        say(f"Couldn't run ollama: {e}", RED)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Koios: a local coding agent (Ollama). --<alias or tag> picks a model, "
+                                 "like --qwen or --coder7; with none, the best that fits your graphics card.")
+    ap.add_argument("prompt", nargs="*", help="a request to start with (then it stays open; with --once it quits)")
+    ap.add_argument("--model", help="a model by alias, tag or Ollama name")
+    ap.add_argument("--host"); ap.add_argument("--ctx", type=int)
+    ap.add_argument("--dir", default=os.getcwd(), help="the project folder (default: here)")
+    ap.add_argument("--yes", action="store_true", help="start in auto mode: no asking before edits and commands")
+    ap.add_argument("--plan", action="store_true", help="start in plan mode")
+    ap.add_argument("--once", action="store_true", help="do the prompt, then quit")
+    ap.add_argument("--models", action="store_true", help="list the models, what fits this card, and quit")
+    ap.add_argument("--add-model", metavar="NAME", help="add an Ollama model to models.json (with --vram, --tags...)")
+    ap.add_argument("--vram", type=float, default=0); ap.add_argument("--tags", default=""); ap.add_argument("--alias")
+    a, extra = ap.parse_known_args()
+    # --qwen, --coder7, --qwen2.5-coder:14b ...: a model by alias, tag or name
+    want = a.model
+    for x in extra:
+        if x.startswith("--") and len(x) > 2:
+            want = x[2:]
+        else:
+            a.prompt.append(x)
+    cfg = load_cfg()
+    host = a.host or os.environ.get("OLLAMA_HOST")
+    if host:
+        cfg["host"] = host if host.startswith("http") else "http://" + host
+    if a.ctx:
+        cfg["num_ctx"] = a.ctx
+    data = load_models()
+    if a.add_model:
+        if a.vram <= 0:
+            say("Say how much graphics memory it needs: --vram GB (the download size plus about 1-3 GB).", YELLOW)
+            return 2
+        m = add_model(data, a.add_model, a.vram, a.ctx or 8192, [t for t in a.tags.split(",") if t], a.alias)
+        say(f"Added {m['name']} as --{m['alias']}. It's picked when it fits your card.", GREEN)
+        return 0
+    gpu, vram = detect_gpu()
+    try:
+        have = installed(cfg)
     except (urllib.error.URLError, OSError):
         say(f"Ollama isn't answering at {cfg['host']}: start it (ollama serve), or --host for another PC.", RED)
         return 1
-    if cfg["model"] not in have and cfg["model"] + ":latest" not in have:
-        say(f"{cfg['model']} isn't downloaded here. Get it with: ollama pull {cfg['model']}", YELLOW)
-        say("These are: " + ", ".join(have), DIM)
-    say("Type a request, or /help.", DIM)
+    if a.models:
+        say(f"{gpu}, {vram:.0f} GB")
+        list_models(data, have, vram)
+        return 0
+    choose(cfg, data, have, vram, want if want else (None if cfg.get("model", "auto") == "auto" else cfg["model"]), bool(a.ctx))
+    proj = Project(a.dir, False)
+    mode = [3 if a.yes else 2 if a.plan else 0]
+
+    def apply_mode():
+        proj.mode = MODES[mode[0]][0]
+
+    def cycle():
+        mode[0] = (mode[0] + 1) % len(MODES)
+        apply_mode()
+
+    def prompt():
+        name, colour, _ = MODES[mode[0]]
+        tag = "" if mode[0] == 0 else f"{colour}[{name}]{END} "
+        return f"{tag}{BLUE}>{END} "
+
+    apply_mode()
+    say(f"{BLUE}{BOLD}Koios{END} {DIM}{VERSION} - {cfg['model']} ({cfg['num_ctx'] // 1024}k) on {gpu.split(' (')[0]}"
+        f"{f', {vram:.0f} GB' if vram else ''} - {proj.root}{END}")
+    say("Type a request, or /help. Shift+Tab: modes.", DIM)
     messages = [{"role": "system", "content": system_prompt(proj)}]
-    todos = []
+    todos, history = [], []
     first = " ".join(a.prompt).strip()
     while True:
         if first:
             line, first = first, ""
-            say(f"{BLUE}>{END} {line}")
+            say(f"{prompt()}{line}")
         else:
             if a.once:
                 return 0
             try:
-                line = input(f"{BLUE}>{END} ").strip()
+                line = read_line(prompt, history, cycle).strip()
             except (EOFError, KeyboardInterrupt):
-                say("")
                 return 0
         if not line:
             continue
@@ -475,21 +753,40 @@ def main():
             elif cmd == "help":
                 say(HELP)
             elif cmd == "models":
-                say("\n".join(models(cfg)))
+                have = installed(cfg); say(f"{gpu}, {vram:.0f} GB"); list_models(data, have, vram)
             elif cmd == "model" and arg:
-                cfg["model"] = arg; save_cfg(cfg); say(f"Model: {arg}", DIM)
+                choose(cfg, data, installed(cfg), vram, arg, False); save_cfg(cfg)
+                say(f"Model: {cfg['model']} ({cfg['num_ctx'] // 1024}k)", DIM)
+            elif cmd == "model":
+                cfg["model"] = "auto"; save_cfg(cfg); choose(cfg, data, installed(cfg), vram, None, False)
+                say(f"Back to picking by the card: {cfg['model']}", DIM)
+            elif cmd == "add":
+                parts = arg.split()
+                if len(parts) >= 2:
+                    try:
+                        m = add_model(data, parts[0], float(parts[1]))
+                        say(f"Added {m['name']} as /model {m['alias']}.", GREEN)
+                    except ValueError:
+                        say("/add NAME GB, like /add qwen3-coder:30b 20", YELLOW)
+                else:
+                    say("/add NAME GB, like /add qwen3-coder:30b 20", YELLOW)
+            elif cmd == "pull":
+                pull(cfg, arg or cfg["model"])
             elif cmd == "ctx" and arg.isdigit():
                 cfg["num_ctx"] = int(arg); save_cfg(cfg); say(f"Context: {arg} tokens", DIM)
             elif cmd == "think":
                 cfg["think"] = not cfg.get("think"); save_cfg(cfg); say(f"Thinking shown: {cfg['think']}", DIM)
-            elif cmd == "yes":
-                proj.auto = {"write": True, "run": True}; say("Not asking before writes and commands.", YELLOW)
-            elif cmd == "ask":
-                proj.auto = {"write": False, "run": False}; say("Asking before writes and commands.", DIM)
+            elif cmd in ("yes", "auto"):
+                mode[0] = 3; apply_mode(); say("Auto mode: no asking before edits and commands.", YELLOW)
+            elif cmd in ("ask", "normal"):
+                mode[0] = 0; apply_mode(); say("Normal mode: asking before edits and commands.", DIM)
+            elif cmd == "plan":
+                mode[0] = 2; apply_mode(); say("Plan mode: it reads and plans, and changes nothing.", BLUE)
             elif cmd == "clear":
                 messages = [{"role": "system", "content": system_prompt(proj)}]; todos.clear(); say("Started over.", DIM)
             elif cmd == "dir" and arg:
-                proj = Project(arg, False); messages = [{"role": "system", "content": system_prompt(proj)}]; say(f"Now in {proj.root}", DIM)
+                proj = Project(arg, False); apply_mode(); messages = [{"role": "system", "content": system_prompt(proj)}]
+                say(f"Now in {proj.root}", DIM)
             elif cmd == "undo":
                 if not proj.backups:
                     say("Nothing to undo.", DIM)
@@ -505,7 +802,7 @@ def main():
             else:
                 say(HELP)
             continue
-        messages.append({"role": "user", "content": line})
+        messages.append({"role": "user", "content": line + (PLAN_NOTE if proj.mode == "plan" else "")})
         try:
             turn(cfg, proj, messages, todos)
         except KeyboardInterrupt:

@@ -9,48 +9,74 @@ turn on. An agent that asks before it acts gets his name.
 
 ## Start
 
-1. Install Ollama and get a coding model:
-   - a 16 GB card (Tesla P100, RTX 4080...): `ollama pull qwen2.5-coder:14b` (the default)
-   - a 6-8 GB card: `ollama pull qwen2.5-coder:7b`, or `qwen3:4b-instruct-2507-q4_K_M` with `--ctx 8192`
-2. In your project folder run the launcher for your model size (each also has a `.ps1` and a `.sh`):
-   - `Koios-14B.bat`: qwen2.5-coder:14b with a 16k context, for a 16 GB card (`Koios.bat` is the same).
-   - `Koios-4B.bat`: the 4B model with an 8k context, so it all stays on a 6 GB card like the RTX 2060.
-
-   Or `python koios.py --model NAME --ctx N --dir PATH`.
+1. Install Ollama and Python 3.9+.
+2. In your project folder run `Koios.bat` (or `Koios.ps1`, `Koios.sh`). Koios finds your graphics card and picks the
+   best model in `models.json` that fits it and is downloaded; when a better one would fit, `/pull` gets it.
 3. Type what you want: "the tests fail, find out why and fix it", "add a --verbose flag", "explain how saving works".
 
-Ollama on another PC (the one with the big card): `--host http://192.168.1.20:11434`, or set `OLLAMA_HOST`.
+## Models
+
+Koios picks by graphics memory, best first:
+
+| Card | Model it picks |
+|---|---|
+| 24 GB | qwen2.5-coder:32b |
+| 16 GB (Tesla P100, RTX 4080) | qwen2.5-coder:14b |
+| 8 GB | qwen2.5-coder:7b |
+| 6 GB (RTX 2060), 4 GB (GTX 1050 Ti) | qwen3 4B Instruct |
+| no card Ollama can use (a Ryzen's own graphics) | qwen2.5-coder 3B or 1.5B, on the processor |
+
+- **Pick one yourself** with its alias or a tag: `koios --qwen` (the best Qwen that fits), `koios --coder7`,
+  `koios --coder14`, or any Ollama name: `koios --model llama3.1:8b`. `Koios-14B.bat` and `Koios-4B.bat` are shortcuts.
+- **See the list:** `koios --models` (or `/models`): what fits this card, and what's downloaded.
+- **Add a better model:** `koios --add-model qwen3-coder:30b --vram 20 --tags qwen,coder` (or `/add NAME GB`), or
+  edit `models.json`. It's picked automatically on a card it fits.
+- Ollama on another PC (the one with the big card): `--host http://192.168.1.20:11434`, or set `OLLAMA_HOST`.
+
+## Modes
+
+**Shift+Tab** cycles them, shown before the prompt:
+
+| Mode | Does |
+|---|---|
+| normal | asks before every edit and command |
+| `[accept edits]` | edits without asking, asks before commands |
+| `[plan]` | reads and searches only, then gives a step-by-step plan; changes nothing |
+| `[auto]` | edits and runs without asking (`--yes` starts here) |
+
+`--plan` starts in plan mode; `/plan`, `/auto`, `/normal` switch from the prompt.
 
 ## What it does
 
-- **Tools:** read files (with line numbers, in parts for big ones), find files by pattern, search contents with a
-  regular expression, edit by exact replacement, write new files, run commands (PowerShell on Windows, sh elsewhere),
-  and a checklist for bigger jobs.
-- **Asks first:** every edit is shown as a coloured diff and every command before it runs; answer yes, no, or always.
-  `--yes` (or `/yes`) stops asking.
+- **Tools:** read files (small ones whole), find files by pattern, search contents with a regular expression, edit by
+  exact replacement, write new files, run commands (PowerShell 7 or cmd on Windows, sh elsewhere), and a checklist
+  for bigger jobs.
+- **Asks first:** every edit is shown as a coloured diff and every command before it runs; yes, no, or always.
+- **Safeguards for small models:** a Python or JSON edit that wouldn't parse is refused, with the line; code sent with
+  its line breaks written out as `\n` is repaired; a reply that announces a step without doing it is sent on; going
+  round in circles is caught; old tool output is trimmed so the context doesn't overflow.
 - **Stays in the project:** paths outside the folder are refused.
 - **Follows your notes:** a `KOIOS.md`, `AGENTS.md` or `CLAUDE.md` in the project is read at the start.
 - **Undo:** `/undo` takes back the last file change, one at a time.
-- Streams its answer, shows its thinking when the model has it (`/think`), and the speed in tokens a second.
+- The line you type: arrows, Home/End, up/down for earlier lines, Esc clears it. Streams the answer, shows the
+  model's thinking (`/think`), and the speed in tokens a second.
 
 | Command | Does |
 |---|---|
-| `/model NAME`, `/models` | switch model, list them (remembered in `~/.koios.json`) |
-| `/ctx N` | context size in tokens (default 16384; 8192 on 6 GB cards) |
-| `/yes`, `/ask` | stop or start asking before writes and commands |
+| `/model NAME` | switch model by alias, tag or name (`/model` alone: back to picking by the card) |
+| `/models`, `/add NAME GB`, `/pull` | the list, add one, download the chosen one |
+| `/ctx N` | context size in tokens |
 | `/undo` | take back the last file change |
 | `/clear` | start over |
 | `/dir PATH` | work in another folder |
 | `/think` | show the model's thinking |
 | `/exit` | quit |
 
-`koios.py --once "request"` does one request and quits (for scripts).
-
-Standard library Python 3.9+ only: no packages to install.
+`koios.py --once "request"` does one request and quits (for scripts). Standard library Python only: nothing to install.
 
 ## Credits
 
-Runs models through [Ollama](https://ollama.com). The suggested model is
-[Qwen2.5-Coder](https://github.com/QwenLM/Qwen2.5-Coder) (Apache-2.0).
+Runs models through [Ollama](https://ollama.com). The models in the list are
+[Qwen2.5-Coder](https://github.com/QwenLM/Qwen2.5-Coder) and [Qwen3](https://github.com/QwenLM/Qwen3) (Apache-2.0).
 
 [Farica☆Kimora](https://github.com/Farica-Kimora) © Cursed Entertainment
