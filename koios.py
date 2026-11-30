@@ -154,6 +154,32 @@ def reindent(body, old_text, new_text):
     return "\n".join(block) + trail, "\n".join(out) + trail
 
 
+def calls_in_text(content):
+    """Tool calls a model wrote out as text instead of as tool calls (Qwen2.5-Coder does: a ```json block, <tool_call>
+    tags, or bare JSON with "name" and "arguments"). Only names of Koios's own tools count."""
+    names = {t["function"]["name"] for t in TOOLS}
+    chunks = re.findall(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", content, re.S)
+    chunks += re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.S)
+    if not chunks and content.strip().startswith("{"):
+        chunks = [content.strip()]
+    found = []
+    for c in chunks:
+        try:
+            obj = json.loads(c)
+        except ValueError:
+            continue
+        for o in obj if isinstance(obj, list) else [obj]:
+            if isinstance(o, dict) and o.get("name") in names:
+                args = o.get("arguments", o.get("parameters", {}))
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                found.append({"function": {"name": o["name"], "arguments": args}})
+    return found
+
+
 def unescape(text):
     """Small models sometimes send code with its line breaks written out as \\n: one long line. Turned back."""
     if "\n" not in text and text.count("\\n") >= 2:
@@ -643,6 +669,8 @@ def turn(cfg, proj, messages, todos):
         fit(messages, cfg["num_ctx"])
         t0 = time.time()
         content, calls, stats = chat(cfg, messages, cfg.get("think", False))
+        if not calls:
+            calls = calls_in_text(content)   # written out as text by models without proper tool calling
         messages.append({"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})})
         # going round in circles (the same words again): a different approach, then stop
         key = re.sub(r"\W+", " ", content.lower()).strip()[:300]
