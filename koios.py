@@ -25,8 +25,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(os.path.expanduser("~"), ".koios.json")
 DEFAULTS = {"model": "qwen2.5-coder:14b", "host": "http://127.0.0.1:11434", "num_ctx": 16384, "temperature": 0.2,
             "think": False, "max_steps": 40}
+# the shell commands run in: PowerShell 7 when it's installed (it has && and ||, like sh), else cmd, else sh
+if os.name == "nt":
+    SHELL = ["pwsh", "-NoProfile", "-Command"] if shutil.which("pwsh") else ["cmd", "/c"]
+else:
+    SHELL = ["sh", "-c"]
+SHELL_NAME = {"pwsh": "PowerShell 7", "cmd": "cmd.exe", "sh": "sh"}[SHELL[0]]
 SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "build", "dist", ".vs", ".idea", "external"}
 MAX_READ = 2000          # lines a read returns at most
+WHOLE_FILE = 600         # files up to this many lines are always read whole
 MAX_OUT = 12000          # characters of tool output given back to the model
 
 # ---- the terminal ---------------------------------------------------------------------------------------------
@@ -106,7 +113,7 @@ TOOLS = [
     tool("search", "Search file contents with a regular expression. Returns file:line: text.",
          pattern={"type": "string"}, glob={"type": "string", "description": "Only files matching this, like *.js", "optional": True},
          ignore_case={"type": "boolean", "optional": True}),
-    tool("run_command", "Run a shell command in the project folder (PowerShell on Windows, sh elsewhere) and get its output.",
+    tool("run_command", "Run a shell command in the project folder (PowerShell 7 or cmd on Windows, sh elsewhere) and get its output.",
          command={"type": "string"}, timeout={"type": "integer", "description": "Seconds (default 120)", "optional": True}),
     tool("todo", "Keep a short checklist of the steps of a bigger task. Pass the whole list each time.",
          items={"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "done": {"type": "boolean"}}}}),
@@ -167,6 +174,8 @@ def run_tool(proj, name, a, todos):
             lines = f.read().splitlines()
         start = max(1, int(a.get("offset") or 1))
         count = min(int(a.get("limit") or MAX_READ), MAX_READ)
+        if len(lines) <= WHOLE_FILE:   # small models read a slice and never read on: a file this size comes whole
+            start, count = 1, len(lines)
         part = lines[start - 1:start - 1 + count]
         out = "\n".join(f"{start + i:>5}  {l}" for i, l in enumerate(part))
         if start - 1 + count < len(lines):
@@ -238,7 +247,7 @@ def run_tool(proj, name, a, todos):
         say(f"{BOLD}run:{END} {cmd}")
         if not proj.ask("run", "Run it?"):
             return "The user said no to running this. Ask what they want instead."
-        shell = ["powershell", "-NoProfile", "-Command", cmd] if os.name == "nt" else ["sh", "-c", cmd]
+        shell = SHELL + [cmd]
         try:
             r = subprocess.run(shell, cwd=proj.root, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                timeout=int(a.get("timeout") or 120))
@@ -302,7 +311,7 @@ def system_prompt(proj):
         "  without a tool when the whole task is done, and then say what you changed and what the checks showed.\n"
         "- Answer briefly and plainly. Don't invent file contents or results: use the tools.\n"
         f"\nProject folder: {proj.root}\nSystem: {platform.system()} {platform.release()}"
-        f" (commands run in {'PowerShell' if os.name == 'nt' else 'sh'})\nTop of the project: {top}" + notes)
+        f" (commands run in {SHELL_NAME}; && and || chain commands there)\nTop of the project: {top}" + notes)
 
 
 def chat(cfg, messages, think_shown=True):
